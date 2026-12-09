@@ -56,7 +56,7 @@ const getListedPricing = async (modelRef: string): Promise<ModelPricing | null> 
   return {
     input: raw.input_cost_per_token ?? 0,
     output: raw.output_cost_per_token ?? 0,
-    cacheRead: raw.cache_read_input_token_cost ?? raw.input_cost_per_token_cache_hit ?? 0,
+    cacheRead: raw.cache_read_input_token_cost ?? raw.input_cost_per_token_cache_hit ?? raw.input_cost_per_token ?? 0,
     cacheCreation: raw.cache_creation_input_token_cost ?? 0,
   }
 }

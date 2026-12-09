@@ -2,6 +2,12 @@
 
 set -e
 
+print-next-steps() {
+	echo
+	echo "Next: follow .agents/skills/bump-deps/SKILL.md to fix the fallout, verify and write the bump report."
+}
+trap print-next-steps EXIT
+
 fnm use
 
 # Update the PocketBase server binary to the latest GitHub release.
@@ -23,6 +29,7 @@ update-pocketbase() {
 
 	local tag
 	tag=$(curl -sL https://api.github.com/repos/pocketbase/pocketbase/releases/latest | grep tag_name | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+	perl -pi -e "s/^ARG PB_VERSION=.*/ARG PB_VERSION=${tag#v}/" Dockerfile.pb
 	if [ "$current" = "${tag#v}" ]; then return; fi
 
 	local url="https://github.com/pocketbase/pocketbase/releases/download/${tag}/pocketbase_${tag#v}_${os}_${arch}.zip"
@@ -50,6 +57,8 @@ rm -f bun.lock pnpm-lock.yaml
 rm -rf node_modules
 
 bun install
+
+bunx biome migrate --write
 
 bun audit
 

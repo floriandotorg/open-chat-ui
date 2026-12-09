@@ -111,7 +111,7 @@ const createMistralAdapter = (apiKey: string): LLMProvider => ({
     try {
       const stream = await client.chat.stream(streamParams as Parameters<typeof client.chat.stream>[0])
 
-      let usage = { promptTokens: 0, completionTokens: 0 }
+      let usage = { promptTokens: 0, completionTokens: 0, cachedTokens: 0 }
       const toolCallAccumulator = new Map<number, { id: string; name: string; args: string }>()
       let stopReason: 'end' | 'tool_use' = 'end'
 
@@ -121,18 +121,20 @@ const createMistralAdapter = (apiKey: string): LLMProvider => ({
         if (typeof delta?.content === 'string' && delta.content) {
           yield { type: 'text_delta', text: delta.content }
         }
-        if (delta && 'toolCalls' in delta && Array.isArray(delta.toolCalls)) {
-          for (const [idx, tc] of delta.toolCalls.entries()) {
-            const tcObj = tc as { id?: string; function?: { name?: string; arguments?: string } }
-            const key = idx
-            if (!toolCallAccumulator.has(key)) {
-              toolCallAccumulator.set(key, { id: '', name: '', args: '' })
-            }
-            const acc = toolCallAccumulator.get(key)
-            if (!acc) continue
-            if (tcObj.id) acc.id = tcObj.id
-            if (tcObj.function?.name) acc.name = tcObj.function.name
-            if (tcObj.function?.arguments) acc.args += tcObj.function.arguments
+        for (const [position, tc] of (delta?.toolCalls ?? []).entries()) {
+          const key = tc.index ?? position
+          const acc = toolCallAccumulator.get(key) ?? { id: '', name: '', args: '' }
+          toolCallAccumulator.set(key, acc)
+          if (tc.id) {
+            acc.id = tc.id
+          }
+          if (tc.function.name) {
+            acc.name = tc.function.name
+          }
+          if (typeof tc.function.arguments === 'string') {
+            acc.args += tc.function.arguments
+          } else if (tc.function.arguments) {
+            acc.args += JSON.stringify(tc.function.arguments)
           }
         }
         if (choice?.finishReason === 'tool_calls') {
@@ -142,6 +144,7 @@ const createMistralAdapter = (apiKey: string): LLMProvider => ({
           usage = {
             promptTokens: event.data.usage.promptTokens ?? 0,
             completionTokens: event.data.usage.completionTokens ?? 0,
+            cachedTokens: event.data.usage.promptTokensDetails?.cachedTokens ?? 0,
           }
         }
       }
@@ -155,7 +158,7 @@ const createMistralAdapter = (apiKey: string): LLMProvider => ({
         yield { type: 'tool_call', toolCall }
       }
 
-      yield { type: 'usage', inputTokens: usage.promptTokens, outputTokens: usage.completionTokens }
+      yield { type: 'usage', inputTokens: usage.promptTokens - usage.cachedTokens, outputTokens: usage.completionTokens, cacheReadInputTokens: usage.cachedTokens }
       yield { type: 'done', stopReason }
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unknown error'

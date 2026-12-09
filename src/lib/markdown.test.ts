@@ -73,6 +73,16 @@ describe('stripMarkdown', () => {
 })
 
 describe('renderMarkdown', () => {
+  it('escapes raw html inside link text', () => {
+    const html = renderMarkdown('[link <img src=x onerror=alert(1)>](https://example.com)')
+    expect(html).not.toContain('<img')
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;')
+  })
+
+  it('keeps inline formatting inside link text', () => {
+    expect(renderMarkdown('[**bold** link](https://example.com)')).toContain('<strong>bold</strong> link</a>')
+  })
+
   it('renders inline math', () => {
     const html = renderMarkdown('The value $x^2$ is squared.')
     expect(html).toContain('katex')

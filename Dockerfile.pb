@@ -1,5 +1,5 @@
 FROM docker.io/library/alpine:latest
-ARG PB_VERSION=0.27.0
+ARG PB_VERSION=0.40.6
 RUN apk add --no-cache unzip ca-certificates curl wget
 WORKDIR /pb
 RUN case "$(uname -m)" in \

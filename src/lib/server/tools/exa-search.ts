@@ -1,5 +1,5 @@
 import type { ToolDefinition } from './types'
-import Exa from 'exa-js'
+import Exa, { ExaError, type SearchResponse } from 'exa-js'
 
 const CATEGORIES = ['company', 'people', 'publication', 'news', 'personal site', 'financial report'] as const
 type Category = (typeof CATEGORIES)[number]
@@ -15,10 +15,15 @@ interface ExaResult {
   highlights?: string[]
 }
 
-interface ExaSearchResponse {
-  results: ExaResult[]
-  resolvedSearchType?: string
-  autoDate?: string
+const describeExaError = (e: unknown): string => {
+  if (!(e instanceof Error)) {
+    return String(e)
+  }
+  if (!(e instanceof ExaError)) {
+    return e.message
+  }
+  const details = [e.tag, e.requestId && `request ${e.requestId}`].filter(Boolean).join(', ')
+  return details ? `${e.message} (${details})` : e.message
 }
 
 const formatResult = (r: ExaResult, n: number): string => {
@@ -93,19 +98,18 @@ export const exaSearch: ToolDefinition = {
 
     const client = new Exa(apiKey)
 
-    let data: ExaSearchResponse
+    let data: SearchResponse<{ highlights: true }>
     try {
-      data = (await client.search(query, {
+      data = await client.search(query, {
         type: 'auto',
         numResults,
         category,
         startPublishedDate,
         endPublishedDate,
         contents: { highlights: true },
-      })) as ExaSearchResponse
+      })
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e)
-      return `Error: Exa search failed. ${msg}`
+      return `Error: Exa search failed. ${describeExaError(e)}`
     }
 
     const results = data.results ?? []

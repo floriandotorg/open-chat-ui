@@ -17,7 +17,7 @@ import sql from 'highlight.js/lib/languages/sql'
 import typescript from 'highlight.js/lib/languages/typescript'
 import xml from 'highlight.js/lib/languages/xml'
 import yaml from 'highlight.js/lib/languages/yaml'
-import { Marked, Parser, type Token, type Tokens } from 'marked'
+import { Marked, type RendererObject, type Token, type Tokens } from 'marked'
 
 const escapeHtml = (str: string) => str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 
@@ -50,7 +50,7 @@ const renderer = {
     const external = EXTERNAL_HREF.test(href)
     const attrs = external ? ' target="_blank" rel="noopener noreferrer"' : ''
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
-    return `<a href="${escapeHtml(href)}"${titleAttr}${attrs}>${Parser.parseInline(tokens)}</a>`
+    return `<a href="${escapeHtml(href)}"${titleAttr}${attrs}>${this.parser.parseInline(tokens)}</a>`
   },
   code({ text, lang }: Tokens.Code) {
     const language = lang ?? ''
@@ -65,7 +65,7 @@ const renderer = {
   html({ text }: Tokens.HTML | Tokens.Tag) {
     return escapeHtml(text)
   },
-}
+} satisfies RendererObject
 
 const sanitizeTokenUrls = (token: Token) => {
   if (token.type === 'link' && DANGEROUS_PROTOCOL.test(token.href)) {
