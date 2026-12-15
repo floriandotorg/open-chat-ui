@@ -436,8 +436,10 @@ describe('branches and recovery', () => {
     const final = assistant({ content: 'hello world', generating: false, eventSeq: 2 })
     const { chat, calls } = setup({ messages: [assistant({ content: 'hello w', eventSeq: 1 })], generating: true, fetchMessage: async () => final })
 
+    chat.ingestEvent({ messageId: 'assist-1', seq: 2, ops: [{ t: 'text', v: 'orld' }] })
     chat.stopStreaming()
     expect(chat.isStreaming).toBe(false)
+    expect(chat.messages[0].content).toBe('hello world')
     await flush()
     await flush()
 
@@ -462,6 +464,31 @@ describe('branches and recovery', () => {
 })
 
 describe('stream events', () => {
+  it('does not walk the message tree or persist an unchanged queue on each delta', async () => {
+    let reads = 0
+    const history = {
+      ...message({ id: 'old' }),
+      get parentId() {
+        ++reads
+        return null
+      },
+    }
+    const writes: unknown[] = []
+    const { chat } = setup({ messages: [history, assistant({ parentId: 'old' })], persistQueue: queue => writes.push(queue) })
+    chat.messageQueue = [{ id: 'queued', content: 'next' }]
+    expect(chat.messages.at(-1)?.content).toBe('')
+    await flush()
+    reads = 0
+    writes.length = 0
+    for (let n = 1; n <= 3; ++n) {
+      chat.ingestEvent({ messageId: 'assist-1', seq: n, ops: [{ t: 'text', v: 'a' }] })
+      expect(chat.messages.at(-1)?.content).toBe('a'.repeat(n))
+      await flush()
+    }
+    expect(reads).toBe(0)
+    expect(writes).toHaveLength(0)
+  })
+
   it('applies text ops on top of the snapshot', () => {
     const { chat } = setup({ messages: [assistant()] })
 

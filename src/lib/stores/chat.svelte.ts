@@ -1,5 +1,5 @@
 import type { BranchMap } from '#lib/message-tree.ts'
-import { createStableAnnotator, resolveAndAnnotate } from '#lib/message-tree.ts'
+import { createStableAnnotator } from '#lib/message-tree.ts'
 import { applyStreamOps } from '#lib/stream-ops.ts'
 import { api } from '#lib/sync/api.ts'
 import { Mutation, mutate, SyncCollection, type Write } from '#lib/sync/collection.svelte.ts'
@@ -7,6 +7,7 @@ import { type ConversationStateRecord, type ConversationsCollection, conversatio
 import { errorMessage } from '#lib/sync/errors.ts'
 import type { ChatMessage, ConversationDetail, ConversationSummary } from '#lib/types/chat.ts'
 import type { FileAttachment, ImageAttachment, StreamEvent, StreamOp, ThinkingEffort } from '#lib/types.ts'
+import { untrack } from 'svelte'
 
 export type FetchStreamEvents = (messageId: string, from: number, to: number | null) => Promise<StreamEvent[]>
 export type FetchMessage = (messageId: string) => Promise<ChatMessage | null>
@@ -76,6 +77,7 @@ const withoutBranchTo =
 export class ChatStore {
   readonly records = new SyncCollection<ChatMessage>({ accept: isSeqAhead })
   status = $state<ChatStoreStatus>('ready')
+  draft = $state('')
   selectedModel = $state('')
   thinkingEffort = $state<ThinkingEffort>('none')
   // The local conversation record, created on the server by the first send.
@@ -87,7 +89,7 @@ export class ChatStore {
   // on every change so deriveds recompute; appliedCache keeps object identity
   // stable per message.
   private live = $state.raw(new Map<string, LiveState>())
-  private appliedCache = new Map<string, { snapshot: ChatMessage; lastSeq: number; result: ChatMessage }>()
+  private appliedCache = new WeakMap<ChatMessage, { lastSeq: number; result: ChatMessage }>()
   private queue = $state<QueueEntry[]>([])
   private discardedIds = new Set<string>()
   private deps: Required<Omit<ChatStoreDeps, 'persistQueue'>>
@@ -144,19 +146,31 @@ export class ChatStore {
 
   private serverGenerating = $derived(this.state?.generating ?? false)
 
-  allMessages = $derived<ChatMessage[]>(this.records.list.map(m => this.decorate(m)))
+  private snapshots = $derived(
+    this.records.list.map(m => {
+      const failure = this.records.failure(m.id)
+      return failure?.error ? { ...m, sendError: failure.error } : m
+    }),
+  )
 
-  messages = $derived(this.annotate(this.allMessages, this.activeBranches))
+  rows = $derived(this.annotate(this.snapshots, this.activeBranches))
 
-  streamingMessage = $derived(this.allMessages.find(m => m.role === 'assistant' && m.generating))
+  allMessages = $derived(this.snapshots.map(m => this.withLive(m)))
 
-  private streamingId = $derived(this.streamingMessage?.id ?? null)
+  messages = $derived(this.rows.map(row => this.withLive(row)))
 
-  isStreaming = $derived(this.serverGenerating || !!this.streamingMessage)
+  private streamingSnapshot = $derived(this.snapshots.find(m => m.role === 'assistant' && m.generating))
 
-  private appliedSteerIds = $derived(new Set(this.allMessages.flatMap(m => m.steers?.map(steer => steer.id) ?? [])))
+  streamingMessage = $derived.by(() => this.streamingSnapshot && this.withLive(this.streamingSnapshot))
 
-  private pendingQueue = $derived(this.queue.filter(entry => !this.appliedSteerIds.has(entry.id)))
+  private streamingId = $derived(this.streamingSnapshot?.id ?? null)
+
+  isStreaming = $derived(this.serverGenerating || !!this.streamingId)
+
+  private snapshotSteerIds = $derived(new Set(this.snapshots.flatMap(m => m.steers?.map(steer => steer.id) ?? [])))
+  private liveSteers = $derived(this.streamingMessage?.steers)
+
+  private pendingQueue = $derived(this.queue.length ? this.queue.filter(entry => !this.snapshotSteerIds.has(entry.id) && !this.liveSteers?.some(steer => steer.id === entry.id)) : this.queue)
 
   get messageQueue() {
     return this.pendingQueue
@@ -166,31 +180,28 @@ export class ChatStore {
     this.queue = v
   }
 
-  private decorate = (m: ChatMessage): ChatMessage => {
-    const withLive = this.withLive(m)
-    const failure = this.records.failure(m.id)
-    return failure?.error ? { ...withLive, sendError: failure.error } : withLive
-  }
-
-  private withLive = (m: ChatMessage): ChatMessage => {
+  withLive = (m: ChatMessage): ChatMessage => {
+    if (!m.generating && !untrack(() => this.live.has(m.id))) {
+      return m
+    }
     const state = this.live.get(m.id)
     const eventSeq = m.eventSeq ?? 0
     if (!state || state.lastSeq <= eventSeq) {
       return m
     }
-    const cached = this.appliedCache.get(m.id)
-    if (cached && cached.snapshot === m && cached.lastSeq === state.lastSeq) {
-      return cached.result
+    const prefix = this.appliedCache.get(m)
+    if (prefix?.lastSeq === state.lastSeq) {
+      return prefix.result
     }
     const ops: StreamOp[] = []
-    for (let seq = eventSeq + 1; seq <= state.lastSeq; ++seq) {
-      const batch = state.ops.get(seq)
+    for (let n = (prefix?.lastSeq ?? eventSeq) + 1; n <= state.lastSeq; ++n) {
+      const batch = state.ops.get(n)
       if (batch) {
         ops.push(...batch)
       }
     }
-    const result = applyStreamOps(m, ops)
-    this.appliedCache.set(m.id, { snapshot: m, lastSeq: state.lastSeq, result })
+    const result = applyStreamOps(prefix?.result ?? m, ops)
+    this.appliedCache.set(m, { lastSeq: state.lastSeq, result })
     return result
   }
 
@@ -204,7 +215,6 @@ export class ChatStore {
     if (this.live.has(messageId)) {
       this.mutateLive(next => next.delete(messageId))
     }
-    this.appliedCache.delete(messageId)
   }
 
   private confirmedEventSeq = (messageId: string): number => this.records.confirmed(messageId)?.eventSeq ?? 0
@@ -335,8 +345,6 @@ export class ChatStore {
     }
   }
 
-  private lastMessageId = (): string | null => resolveAndAnnotate(this.allMessages, this.activeBranches).at(-1)?.id ?? null
-
   private userMessage = (parentId: string | null, content: string, images?: ImageAttachment[], files?: FileAttachment[]): ChatMessage => ({
     id: this.deps.id(),
     conversationId: this.conversationId,
@@ -427,8 +435,8 @@ export class ChatStore {
       this.queue = [...this.queue, { id: this.deps.id(), content, images, files }]
       return
     }
-    const isFirstMessage = this.allMessages.length === 0
-    const message = this.userMessage(this.lastMessageId(), content, images, files)
+    const isFirstMessage = this.records.list.length === 0
+    const message = this.userMessage(this.rows.at(-1)?.id ?? null, content, images, files)
     const sent = await this.generate(new Mutation(this.userWrites(message), { keepOnError: true }), { message: content, parentId: message.parentId ?? null, userMsgId: message.id, skipUserInsert: false, images, files })
     if (sent && isFirstMessage) {
       void this.fetchTitle()
@@ -559,7 +567,6 @@ export class ChatStore {
   }
 
   seed = (detail: ConversationDetail, since?: number) => {
-    this.appliedCache.clear()
     this.records.reset(detail.messages, { since })
     this.deps.conversationStates.receive(detail.conversation, { since })
     for (const messageId of this.live.keys()) {

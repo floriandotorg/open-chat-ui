@@ -45,6 +45,23 @@ const marked = new Marked()
 
 const EXTERNAL_HREF = /^(https?:)?\/\//i
 
+const isCode = (token: Token): token is Tokens.Code => token.type === 'code' && typeof token.text === 'string'
+
+const codeBlock = ({ text, lang }: Tokens.Code, streaming = false) => {
+  const language = escapeHtml(lang ?? '')
+  const escaped = escapeHtml(text)
+  let codeHtml = escaped
+  let gutter = ''
+  if (!streaming) {
+    const highlighted = language && hljs.getLanguage(language) ? hljs.highlight(text, { language }).value : escaped
+    const lines = highlighted.split('\n')
+    const numbers = lines.map((_, n) => `<span class="code-line-number">${n + 1}</span>`).join('')
+    gutter = `<div class="code-line-numbers">${numbers}</div>`
+    codeHtml = lines.map(line => `<span class="code-line">${line || ' '}</span>`).join('')
+  }
+  return `<div class="code-block"><div class="code-header"><span class="code-lang">${language}</span><button class="code-copy" data-code="${escaped}"><span>Copy</span></button></div><div class="code-content">${gutter}<pre><code class="hljs language-${language}">${codeHtml}</code></pre></div></div>`
+}
+
 const renderer = {
   link({ href, title, tokens }: Tokens.Link) {
     const external = EXTERNAL_HREF.test(href)
@@ -52,16 +69,7 @@ const renderer = {
     const titleAttr = title ? ` title="${escapeHtml(title)}"` : ''
     return `<a href="${escapeHtml(href)}"${titleAttr}${attrs}>${this.parser.parseInline(tokens)}</a>`
   },
-  code({ text, lang }: Tokens.Code) {
-    const language = lang ?? ''
-    const highlighted = language && hljs.getLanguage(language) ? hljs.highlight(text, { language }).value : escapeHtml(text)
-
-    const lines = highlighted.split('\n')
-    const lineNumbersHtml = lines.map((_, n) => `<span class="code-line-number">${n + 1}</span>`).join('')
-    const codeHtml = lines.map(line => `<span class="code-line">${line || ' '}</span>`).join('')
-
-    return `<div class="code-block"><div class="code-header"><span class="code-lang">${language}</span><button class="code-copy" data-code="${escapeHtml(text)}"><span>Copy</span></button></div><div class="code-content"><div class="code-line-numbers">${lineNumbersHtml}</div><pre><code class="hljs language-${language}">${codeHtml}</code></pre></div></div>`
-  },
+  code: codeBlock,
   html({ text }: Tokens.HTML | Tokens.Tag) {
     return escapeHtml(text)
   },
@@ -157,7 +165,7 @@ const renderBlockCached = (raw: string, mathBlocks: string[]): string => {
   if (hit !== undefined) {
     return hit
   }
-  const html = restoreMath(marked.parse(raw) as string, mathBlocks)
+  const html = restoreMath(marked.parse(raw, { async: false }), mathBlocks)
   if (blockCache.size >= BLOCK_CACHE_MAX) {
     const oldest = blockCache.keys().next().value
     if (oldest !== undefined) {
@@ -174,7 +182,17 @@ const renderBlockCached = (raw: string, mathBlocks: string[]): string => {
 // with a content-keyed cache means only the block being extended pays the
 // marked + hljs + katex cost on each delta, and unchanged blocks keep their
 // DOM when patched via one {@html} per block.
-export const renderMarkdownBlocks = (text: string): string[] => {
-  const { text: textWithoutMath, mathBlocks } = extractMath(normalizeFences(text))
-  return marked.lexer(textWithoutMath).map(token => renderBlockCached(token.raw, mathBlocks))
+export const renderMarkdownBlocks = (text: string, streaming = false): string[] => {
+  const normalized = normalizeFences(text)
+  const { text: textWithoutMath, mathBlocks } = normalized.includes('$') ? extractMath(normalized) : { text: normalized, mathBlocks: [] }
+  const tokens = marked.lexer(textWithoutMath)
+  return tokens.map((token, n) => {
+    if (streaming && n === tokens.length - 1) {
+      if (isCode(token)) {
+        return codeBlock(token, true)
+      }
+      return restoreMath(marked.parse(token.raw, { async: false }), mathBlocks)
+    }
+    return renderBlockCached(token.raw, mathBlocks)
+  })
 }

@@ -45,6 +45,24 @@ describe('conversations', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/conversations/a', expect.objectContaining({ method: 'PATCH', body: JSON.stringify({ favorite: true }) }))
   })
 
+  it('shows rapid star clicks immediately but commits them in click order', async () => {
+    conversations.reset([summary('a')])
+    const first = Promise.withResolvers<Response>()
+    const fetchMock = stubFetch(async () => new Response('{}')).mockImplementationOnce(() => first.promise)
+
+    const favorite = setFavorite('a', true)
+    expect(conversations.get('a')?.favorite).toBe(true)
+    const unfavorite = setFavorite('a', false)
+    expect(conversations.get('a')?.favorite).toBe(false)
+    const concurrent = fetchMock.mock.calls.length
+    first.resolve(new Response('{}'))
+    await Promise.all([favorite, unfavorite])
+
+    expect(concurrent).toBe(1)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(conversations.confirmed('a')?.favorite).toBe(false)
+  })
+
   it('reverts a failed favorite and reports why', async () => {
     const errors: string[] = []
     const stop = onSyncError(message => errors.push(message))

@@ -15,7 +15,19 @@ export const conversationStates = new SyncCollection<ConversationStateRecord>()
 
 const patchConversation = (id: string, patch: Partial<ConversationSummary>, body: Record<string, unknown>) => mutate([conversations.patch(id, patch)], () => api.patch(`/api/conversations/${id}`, body))
 
-export const setFavorite = (id: string, favorite: boolean) => patchConversation(id, { favorite }, { favorite })
+const favoriteWrites = new Map<string, Promise<void>>()
+
+export const setFavorite = (id: string, favorite: boolean) => {
+  const previous = favoriteWrites.get(id)
+  const commit = () => api.patch(`/api/conversations/${id}`, { favorite })
+  const pending = mutate([conversations.patch(id, { favorite })], () => (previous ? previous.then(commit) : commit()))
+  favoriteWrites.set(id, pending)
+  return pending.finally(() => {
+    if (favoriteWrites.get(id) === pending) {
+      favoriteWrites.delete(id)
+    }
+  })
+}
 
 export const setSystemPrompt = (id: string, systemPromptId: string | null, content: string | null) => patchConversation(id, { systemPromptId }, { systemPromptId, systemPrompt: content })
 

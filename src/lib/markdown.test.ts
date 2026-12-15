@@ -199,6 +199,17 @@ describe('renderMarkdownBlocks', () => {
     expect(after[after.length - 1]).toContain('continues')
   })
 
+  it('escapes streaming code without repeatedly highlighting it, then highlights the finished block', () => {
+    const source = '```js\nconst value = "<script>"'
+    const live = renderMarkdownBlocks(source, true).join('')
+    expect(live).toContain('&lt;script&gt;')
+    expect(live).toContain('class="code-copy"')
+    expect(live).toContain('class="code-lang">js')
+    expect(live).not.toContain('hljs-keyword')
+    expect(renderMarkdownBlocks(source).join('')).toContain('hljs-keyword')
+    expect(renderMarkdownBlocks(`${source}\n\`\`\`\n\nmore`, true).join('')).toContain('hljs-keyword')
+  })
+
   it('does not split inside fenced code blocks', () => {
     const blocks = renderMarkdownBlocks('```js\nconst a = 1\n\nconst b = 2\n```')
     expect(blocks.filter(b => b.includes('code-block'))).toHaveLength(1)

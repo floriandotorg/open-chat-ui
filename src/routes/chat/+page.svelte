@@ -3,13 +3,16 @@ import { goto } from '$app/navigation'
 import { resolve } from '$app/paths'
 import { page } from '$app/state'
 import ChatInput from '#lib/components/ChatInput.svelte'
+import type { ChatStore } from '#lib/stores/chat.svelte.ts'
 import { chatContext } from '#lib/stores/chat-context.svelte.ts'
 import { getChatStores } from '#lib/stores/chat-sync.svelte.ts'
 import type { FileAttachment, ImageAttachment } from '#lib/types.ts'
+import ChatThread from './ChatThread.svelte'
 import { onMount, tick } from 'svelte'
 
 const ctx = chatContext
 
+let started = $state<ChatStore>()
 let textarea: HTMLTextAreaElement | undefined = $state()
 
 $effect(() => {
@@ -24,6 +27,7 @@ const startConversation = (content: string, images?: ImageAttachment[], files?: 
   const store = getChatStores().createEmpty({ id, title: 'New Chat', favorite: false, generating: false, systemPromptId: ctx.currentSystemPromptId, defaultModel: ctx.selectedModel || null, updatedAt: new Date() })
   store.selectedModel = ctx.selectedModel
   store.thinkingEffort = ctx.thinkingEffort
+  started = store
   void store.sendMessage(content, images, files)
   void goto(resolve('/chat/[conversationId]', { conversationId: id }), { replace })
 }
@@ -38,11 +42,15 @@ onMount(() => {
 })
 </script>
 
-<div class="flex h-full flex-col items-center justify-center px-4 lg:px-8">
-  <div class="mb-8 text-center">
-    <h2 class="text-xl font-semibold text-gray-900 dark:text-white">What can I help you with?</h2>
+{#if started}
+  <ChatThread chat={started} />
+{:else}
+  <div class="flex h-full flex-col items-center justify-center px-4 lg:px-8">
+    <div class="mb-8 text-center">
+      <h2 class="text-xl font-semibold text-gray-900 dark:text-white">What can I help you with?</h2>
+    </div>
+    <div class="w-full">
+      <ChatInput onsubmit={handleSubmit} disabled={!ctx.selectedModel} bind:textarea />
+    </div>
   </div>
-  <div class="w-full">
-    <ChatInput onsubmit={handleSubmit} disabled={!ctx.selectedModel} bind:textarea />
-  </div>
-</div>
+{/if}

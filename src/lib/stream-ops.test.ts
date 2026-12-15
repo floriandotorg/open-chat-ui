@@ -192,6 +192,14 @@ describe('applyStreamOps', () => {
     expect(result.steers).toEqual([{ id: 's1', content: 'focus on docs', textOffset: 0, toolCallsBefore: 1, codeExecutionsBefore: 1 }])
   })
 
+  it('preserves steer identity while appending text without mutating earlier snapshots', () => {
+    const base = applyStreamOps(baseMessage(), [{ t: 'steer', id: 'one', content: 'first', textOffset: 0 }])
+    const next = applyStreamOps(base, [{ t: 'text', v: 'abc' }])
+    expect(next.steers).toBe(base.steers)
+    expect(applyStreamOps(next, [{ t: 'steer', id: 'two', content: 'second', textOffset: 3 }]).steers).toHaveLength(2)
+    expect(base.steers).toHaveLength(1)
+  })
+
   it('ignores a steer that is already part of the snapshot', () => {
     const steer = { id: 's1', content: 'x', textOffset: 0, toolCallsBefore: 0, codeExecutionsBefore: 0 }
     const result = applyStreamOps(baseMessage({ steers: [steer] }), [{ t: 'steer', id: 's1', content: 'x', textOffset: 0 }])

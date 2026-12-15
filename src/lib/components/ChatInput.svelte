@@ -5,19 +5,20 @@ import { tick } from 'svelte'
 
 let {
   onsubmit,
+  content = $bindable(''),
   disabled = false,
   isStreaming = false,
   onstop,
   textarea = $bindable(),
 }: {
   onsubmit: (content: string, images?: ImageAttachment[], files?: FileAttachment[]) => void
+  content?: string
   disabled?: boolean
   isStreaming?: boolean
   onstop?: () => void
   textarea?: HTMLTextAreaElement
 } = $props()
 
-let content = $state('')
 let fileInput: HTMLInputElement | undefined = $state()
 let dictationState = $state<'idle' | 'recording' | 'transcribing' | 'error'>('idle')
 let dictationError = $state('')
@@ -171,9 +172,6 @@ const submit = () => {
   pendingImages = []
   pendingFiles = []
   content = ''
-  if (textarea) {
-    textarea.style.height = 'auto'
-  }
 }
 
 afterNavigate(async () => {
@@ -181,15 +179,17 @@ afterNavigate(async () => {
   if (textarea && !disabled) textarea.focus()
 })
 
-const autoResize = () => {
-  if (!textarea) return
-  textarea.style.height = 'auto'
-  textarea.style.height = `${Math.min(textarea.scrollHeight, 200)}px`
-}
-
 $effect(() => {
-  content
-  tick().then(autoResize)
+  if (CSS.supports('field-sizing', 'content') || !textarea) {
+    return
+  }
+  const input = textarea
+  void content
+  const frame = requestAnimationFrame(() => {
+    input.style.height = 'auto'
+    input.style.height = `${input.scrollHeight}px`
+  })
+  return () => cancelAnimationFrame(frame)
 })
 
 const BAR_COUNT = 50
@@ -528,7 +528,6 @@ const cancelRecording = () => {
           bind:this={textarea}
           bind:value={content}
           onkeydown={handleKeydown}
-          oninput={autoResize}
           onpaste={handlePaste}
           placeholder="Send a Message"
           rows="1"
@@ -536,7 +535,7 @@ const cancelRecording = () => {
           spellcheck="true"
           {...{ autocorrect: 'off' }}
           disabled={disabled}
-          class="flex-1 resize-none bg-transparent py-1.5 text-sm outline-none placeholder:text-gray-400 disabled:opacity-50 dark:text-white dark:placeholder:text-neutral-400"
+          class="max-h-[200px] min-w-0 flex-1 field-sizing-content resize-none bg-transparent py-1.5 text-sm outline-none placeholder:text-gray-400 disabled:opacity-50 dark:text-white dark:placeholder:text-neutral-400"
         ></textarea>
 
         <div class="flex shrink-0 items-center gap-1">

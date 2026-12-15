@@ -47,6 +47,33 @@ const liveSearchResults = $derived(searchResults?.filter(hit => liveConversation
 
 const filteredSearchResults = $derived(showFavoritesOnly && liveSearchResults ? liveSearchResults.filter(r => r.favorite) : liveSearchResults)
 
+const PAGE_SIZE = 60
+let visibleCount = $state(PAGE_SIZE)
+let sidebar: HTMLElement
+let moreButton = $state<HTMLButtonElement>()
+const total = $derived(isSearching ? (filteredSearchResults?.length ?? 0) : filteredConversations.length)
+
+const showMore = () => {
+  visibleCount += PAGE_SIZE
+}
+
+$effect(() => {
+  if (!moreButton) {
+    return
+  }
+  void visibleCount
+  const observer = new IntersectionObserver(
+    entries => {
+      if (entries.some(entry => entry.isIntersecting)) {
+        showMore()
+      }
+    },
+    { root: sidebar, rootMargin: '400px' },
+  )
+  observer.observe(moreButton)
+  return () => observer.disconnect()
+})
+
 const groupedConversations = $derived.by(() => {
   const now = new Date()
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate())
@@ -60,8 +87,8 @@ const groupedConversations = $derived.by(() => {
     ['Older', []],
   ]
 
-  for (const conv of filteredConversations) {
-    const date = new Date(conv.updatedAt)
+  for (const conv of filteredConversations.slice(0, visibleCount)) {
+    const date = conv.updatedAt
     if (date >= today) buckets[0][1].push(conv)
     else if (date >= yesterday) buckets[1][1].push(conv)
     else if (date >= weekAgo) buckets[2][1].push(conv)
@@ -136,7 +163,7 @@ const toggleFavorite = (e: Event, convId: string, currentFavorite: boolean) => {
 }
 </script>
 
-<nav class="no-scrollbar flex-1 overflow-y-auto px-2.5 pt-[calc(env(safe-area-inset-top)+6.5rem)] pb-[calc(env(safe-area-inset-bottom)+3.75rem)]">
+<nav bind:this={sidebar} class="no-scrollbar flex-1 overflow-y-auto px-2.5 pt-[calc(env(safe-area-inset-top)+6.5rem)] pb-[calc(env(safe-area-inset-bottom)+3.75rem)]">
   {#if isSearching}
     {#if filteredSearchResults === null && searching}
       <div class="px-3 py-8 text-center text-sm text-gray-400 dark:text-neutral-500">Searching…</div>
@@ -144,7 +171,7 @@ const toggleFavorite = (e: Event, convId: string, currentFavorite: boolean) => {
       <div class="convo-section-label">
         {filteredSearchResults.length} result{filteredSearchResults.length === 1 ? '' : 's'}
       </div>
-      {#each filteredSearchResults as hit (hit.id)}
+      {#each filteredSearchResults.slice(0, visibleCount) as hit (hit.id)}
         <a
           href={resolve('/chat/[conversationId]', { conversationId: hit.id })}
           data-sveltekit-preload-data="hover"
@@ -260,6 +287,9 @@ const toggleFavorite = (e: Event, convId: string, currentFavorite: boolean) => {
     {#if groupedConversations.length === 0}
       <div class="px-3 py-8 text-center text-sm text-gray-400 dark:text-neutral-500">No chats yet</div>
     {/if}
+  {/if}
+  {#if visibleCount < total}
+    <button bind:this={moreButton} onclick={showMore} class="w-full py-2 text-sm text-gray-500 dark:text-neutral-400">Show more</button>
   {/if}
 </nav>
 

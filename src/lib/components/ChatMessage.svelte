@@ -39,8 +39,10 @@ let selectionHeld = $state(false)
 // Selection tracking exists to freeze rendering against mid-generation
 // realtime updates, so the document-level listener only runs while this
 // message is generating instead of once per message in the conversation
+const generating = $derived(message.generating)
+
 $effect(() => {
-  if (!message.generating) {
+  if (!generating) {
     selectionHeld = false
     return
   }
@@ -55,7 +57,7 @@ $effect(() => {
 // Rendering state freezes while a selection overlaps this message so mid-generation
 // realtime updates cannot destroy the selection
 // svelte-ignore state_referenced_locally
-let displayed = $state(message)
+let displayed = $state.raw(message)
 $effect(() => {
   if (selectionHeld) return
   displayed = message
@@ -76,8 +78,8 @@ let editTextarea: HTMLTextAreaElement | undefined = $state()
 
 let hasBranches = $derived((displayed.siblingCount ?? 1) > 1)
 
-const renderBlocks = (content: string): string[] => {
-  const out = renderMarkdownBlocks(content).map(html => processCitations(html, citations))
+const renderBlocks = (content: string, streaming: boolean): string[] => {
+  const out = renderMarkdownBlocks(content, streaming).map(html => processCitations(html, citations))
   if (out.some(html => html.includes('math-pending'))) {
     whenKatexReady()
       ?.then(() => ++mathVersion)
@@ -88,7 +90,7 @@ const renderBlocks = (content: string): string[] => {
 
 const renderedSegments = $derived.by(() => {
   void mathVersion
-  return segments.map(segment => (segment.type === 'text' ? { ...segment, blocks: renderBlocks(segment.content) } : segment))
+  return segments.map((segment, n) => (segment.type === 'text' ? { ...segment, blocks: renderBlocks(segment.content, !!displayed.generating && n === segments.length - 1) } : segment))
 })
 
 type RenderedSegment = (typeof renderedSegments)[number]
