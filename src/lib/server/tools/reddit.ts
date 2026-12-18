@@ -1,12 +1,16 @@
 import type { ToolContext, ToolDefinition } from './types'
-import { AuthenticationError, DecodoClient, Target } from '@decodo/sdk-ts'
 
 const BASE_URL = 'https://www.reddit.com'
+const FETCHLAYER_URL = 'https://api.fetchlayer.dev/reddit'
 const USER_AGENT = 'script:open-chat-ui-reddit:v1.0.0'
 const TIMEOUT_MS = 30_000
+const FETCHLAYER_TIMEOUT_MS = 45_000
+const FETCHLAYER_PAGE_SIZE = 25
 const MIN_DELAY_MS = 300
 const MAX_DELAY_MS = 800
 const DEFAULT_MAX_CHARS = 1000
+const SNIPPET_CHARS = 800
+const REMOVED_BODIES = new Set(['[deleted]', '[removed]'])
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 const randInt = (min: number, max: number) => Math.min(min, max) + Math.floor(Math.random() * (Math.abs(max - min) + 1))
@@ -40,9 +44,86 @@ const extractPostId = (input: unknown): string | null => {
   return m ? m[1] : null
 }
 
-const DECODO_SCRAPE_FAILED = 'Decodo could not scrape Reddit'
+const postUrlFor = (input: unknown, postId: string) => {
+  const s = String(input ?? '').trim()
+  return /^https?:\/\//i.test(s) ? s : `${BASE_URL}/comments/${postId}/`
+}
 
-const isRetryable = (message: string) => message.includes('HTTP 429') || message.includes('HTTP 5') || message.includes('aborted') || message.includes('HTML instead of') || message.includes(DECODO_SCRAPE_FAILED) || message.toLowerCase().includes('rate limit') || message.toLowerCase().includes('timeout')
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+const optString = (v: unknown) => (typeof v === 'string' ? v : undefined)
+const optNumber = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+const records = (v: unknown) => (Array.isArray(v) ? v.filter(isRecord) : [])
+
+class FetchLayerError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+  ) {
+    super(message)
+  }
+}
+
+const isRetryable = (error: Error) => {
+  if (error instanceof FetchLayerError) {
+    return error.retryable
+  }
+  const message = error.message.toLowerCase()
+  return message.includes('http 429') || message.includes('http 5') || message.includes('aborted') || message.includes('html instead of') || message.includes('rate limit') || message.includes('timeout')
+}
+
+const withRetry = async <T>(request: () => Promise<T>, retries = 3): Promise<T> => {
+  let lastErr: Error | null = null
+  for (let attempt = 0; attempt <= retries; ++attempt) {
+    try {
+      return await request()
+    } catch (e) {
+      lastErr = e instanceof Error ? e : new Error(String(e))
+      if (!isRetryable(lastErr) || attempt === retries) break
+      await sleep(600 * 2 ** attempt + randInt(0, 400))
+    }
+  }
+  throw lastErr ?? new Error('Request failed')
+}
+
+interface RedditItem {
+  subreddit?: string
+  title?: string
+  created_at: string | null
+  url: string | null
+  snippet: string | null
+  score?: number
+  num_comments?: number
+}
+
+interface PostsQuery {
+  subreddit: string
+  sort: string
+  time: string
+  limit: number
+}
+
+interface SearchQuery {
+  query: string
+  subreddit: string | null
+  sort: string
+  time: string
+  limit: number
+  withBody: boolean
+}
+
+interface ThreadQuery {
+  postId: string
+  postUrl: string
+  limit: number
+  maxDepth: number
+  maxChars: number
+}
+
+interface RedditSource {
+  posts: (q: PostsQuery) => Promise<RedditItem[]>
+  search: (q: SearchQuery) => Promise<RedditItem[]>
+  thread: (q: ThreadQuery) => Promise<{ post: RedditItem | null; comments: RedditItem[] }>
+}
 
 const fetchRedditJsonDirect = async (url: string): Promise<unknown> => {
   await sleep(randInt(MIN_DELAY_MS, MAX_DELAY_MS))
@@ -62,144 +143,7 @@ const fetchRedditJsonDirect = async (url: string): Promise<unknown> => {
   }
 }
 
-const NAMED_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' }
-
-const decodeEntities = (s: string) =>
-  s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, entity: string) => {
-    if (entity[0] !== '#') {
-      return NAMED_ENTITIES[entity.toLowerCase()] ?? match
-    }
-    const codePoint = entity[1].toLowerCase() === 'x' ? Number.parseInt(entity.slice(2), 16) : Number.parseInt(entity.slice(1), 10)
-    return Number.isFinite(codePoint) ? String.fromCodePoint(codePoint) : match
-  })
-
-const anchorToMarkdown = (_match: string, href: string, innerHtml: string) => {
-  const text = innerHtml.replace(/<[^>]+>/g, '').trim()
-  if (href.startsWith('/') && text === href.slice(1)) {
-    return text
-  }
-  const url = href.startsWith('/') ? `${BASE_URL}${href}` : href
-  if (!text || text === url) {
-    return url
-  }
-  return `[${text}](${url})`
-}
-
-const htmlToText = (html: string) =>
-  decodeEntities(
-    html
-      .replace(/<a\b[^>]*\bhref="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, anchorToMarkdown)
-      .replace(/<br\s*\/?>/gi, '\n')
-      .replace(/<\/(p|li|blockquote|pre|h[1-6])>/gi, '\n\n')
-      .replace(/<[^>]+>/g, ''),
-  )
-    .split('\n')
-    .map(line => line.replace(/\s+/g, ' ').trim())
-    .join('\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
-
-const atomTag = (entry: string, tag: string) => entry.match(new RegExp(`<${tag}[^>]*>([\\s\\S]*?)</${tag}>`))?.[1] ?? null
-const atomAttr = (entry: string, tag: string, attr: string) => entry.match(new RegExp(`<${tag}\\b[^>]*\\b${attr}="([^"]*)"`))?.[1] ?? null
-
-const atomMarkdownBody = (entry: string) => {
-  const content = atomTag(entry, 'content')
-  if (!content) {
-    return null
-  }
-  const markdownDiv = decodeEntities(content).match(/<div class="md">([\s\S]*?)<\/div>\s*<!-- SC_ON -->/)
-  return markdownDiv ? htmlToText(markdownDiv[1]) || null : null
-}
-
-const atomEntryToThing = (entry: string): RedditThing => {
-  const id = atomTag(entry, 'id') ?? ''
-  const link = atomAttr(entry, 'link', 'href')
-  const createdAt = Date.parse(atomTag(entry, 'published') ?? atomTag(entry, 'updated') ?? '')
-  const body = atomMarkdownBody(entry)
-  return {
-    kind: id.split('_')[0],
-    data: {
-      subreddit: atomAttr(entry, 'category', 'term') ?? undefined,
-      title: decodeEntities(decodeEntities(atomTag(entry, 'title') ?? '')),
-      author: atomTag(entry, 'name')?.replace(/^\/u\//, ''),
-      created_utc: Number.isFinite(createdAt) ? createdAt / 1000 : 0,
-      permalink: link ? new URL(link).pathname : null,
-      selftext: body ?? undefined,
-      body: body ?? undefined,
-    },
-  }
-}
-
-const parseRedditAtomFeed = (feed: string, url: string) => {
-  const things = [...feed.matchAll(/<entry>([\s\S]*?)<\/entry>/g)].map(match => atomEntryToThing(match[1]))
-  if (!new URL(url).pathname.includes('/comments/')) {
-    return { data: { children: things } }
-  }
-  return [{ data: { children: things.filter(thing => thing.kind === 't3') } }, { data: { children: things.filter(thing => thing.kind === 't1') } }]
-}
-
-const toRssUrl = (url: string) => {
-  const rssUrl = new URL(url)
-  rssUrl.pathname = rssUrl.pathname.replace(/\.json$/, '.rss')
-  return rssUrl.toString()
-}
-
-const decodoFailureMessage = (result: unknown) => {
-  if (!result || typeof result !== 'object') {
-    return null
-  }
-  const status = 'status_code' in result ? result.status_code : 'unknown'
-  const message = 'message' in result && typeof result.message === 'string' ? result.message : 'no content returned'
-  return `${DECODO_SCRAPE_FAILED} (status ${status}): ${message}`
-}
-
-const normalizeDecodoToken = (raw: string) => (raw.includes(':') ? Buffer.from(raw, 'utf8').toString('base64') : raw)
-
-// Reddit blocks Decodo on .json endpoints (status 613) but serves the equivalent .rss feeds
-const scrapeRedditViaDecodo = async (url: string, token: string): Promise<unknown> => {
-  const client = new DecodoClient({ webScrapingApi: { token: normalizeDecodoToken(token) } })
-  const rssUrl = toRssUrl(url)
-  let result: Awaited<ReturnType<typeof client.webScrapingApi.scrape>>
-  try {
-    result = await client.webScrapingApi.scrape({
-      target: Target.Universal,
-      url: rssUrl,
-      proxy_pool: 'premium',
-    })
-  } catch (e) {
-    if (e instanceof AuthenticationError) {
-      throw new Error('Decodo authentication failed — check your Decodo Web Scraping API credentials (username:password) in Settings > Tools.')
-    }
-    throw e
-  }
-  const content = result.results?.[0]?.content
-  if (typeof content !== 'string') {
-    throw new Error(decodoFailureMessage(result) ?? `${DECODO_SCRAPE_FAILED}: no content returned`)
-  }
-  if (!content.includes('<feed')) {
-    throw new Error('Decodo returned HTML instead of an RSS feed')
-  }
-  return parseRedditAtomFeed(content, rssUrl)
-}
-
-const fetchRedditJson = async (url: string, token: string | null): Promise<unknown> => (token ? scrapeRedditViaDecodo(url, token) : fetchRedditJsonDirect(url))
-
-const fetchWithRetry = async (url: string, token: string | null, retries = 3): Promise<unknown> => {
-  let lastErr: Error | null = null
-  for (let attempt = 0; attempt <= retries; ++attempt) {
-    try {
-      return await fetchRedditJson(url, token)
-    } catch (e) {
-      lastErr = e instanceof Error ? e : new Error(String(e))
-      if (!isRetryable(lastErr.message) || attempt === retries) break
-      await sleep(600 * 2 ** attempt + randInt(0, 400))
-    }
-  }
-  throw lastErr ?? new Error('Request failed')
-}
-
 const buildUrl = (path: string) => {
-  if (/^https?:\/\//i.test(path)) return path
   const [p, qs] = path.split('?')
   const jsonPath = p.endsWith('.json') ? p : `${p}.json`
   return qs ? `${BASE_URL}${jsonPath}?${qs}` : `${BASE_URL}${jsonPath}`
@@ -213,7 +157,7 @@ interface Listing {
   data?: { children?: RedditThing[]; after?: string; before?: string }
 }
 
-const normalisePost = (node: RedditThing) => {
+const normalisePost = (node: RedditThing): RedditItem => {
   const d = node.data ?? (node as Record<string, unknown>)
   const utc = (d.created_utc as number) ?? 0
   const selftext = d.selftext as string | undefined
@@ -222,7 +166,7 @@ const normalisePost = (node: RedditThing) => {
     title: d.title as string | undefined,
     created_at: utc ? toIso(utc) : null,
     url: permalink(d.permalink as string | undefined),
-    snippet: selftext ? selftext.slice(0, 800) : null,
+    snippet: selftext ? selftext.slice(0, SNIPPET_CHARS) : null,
     score: d.score as number | undefined,
     num_comments: d.num_comments as number | undefined,
   }
@@ -233,7 +177,7 @@ interface CommentOpts {
   maxChars: number
   subreddit: string | undefined
 }
-const normaliseComment = (node: RedditThing, { depth, maxChars, subreddit }: CommentOpts) => {
+const normaliseComment = (node: RedditThing, { depth, maxChars, subreddit }: CommentOpts): RedditItem => {
   const d = node.data ?? (node as Record<string, unknown>)
   const utc = (d.created_utc as number) ?? 0
   const body = (d.body as string) ?? ''
@@ -243,56 +187,143 @@ const normaliseComment = (node: RedditThing, { depth, maxChars, subreddit }: Com
     created_at: utc ? toIso(utc) : null,
     url: permalink(d.permalink as string | undefined),
     snippet: body ? body.slice(0, maxChars) : null,
-  }
-}
-
-const normaliseThreadPost = (node: RedditThing) => {
-  const d = node.data ?? (node as Record<string, unknown>)
-  const utc = (d.created_utc as number) ?? 0
-  const selftext = d.selftext as string | undefined
-  return {
-    subreddit: d.subreddit as string | undefined,
-    title: d.title as string | undefined,
-    created_at: utc ? toIso(utc) : null,
-    url: permalink(d.permalink as string | undefined),
-    snippet: selftext ? selftext.slice(0, 800) : null,
+    score: d.score as number | undefined,
   }
 }
 
 interface TreeOpts {
   depth?: number
-  maxDepth?: number
-  maxChars?: number
+  maxDepth: number
+  maxChars: number
   subreddit?: string
 }
-const parseCommentsTree = (children: RedditThing[], opts: TreeOpts): { comments: ReturnType<typeof normaliseComment>[]; moreCount: number } => {
-  const { depth = 0, maxDepth = 8, maxChars = DEFAULT_MAX_CHARS, subreddit } = opts
-  const out: ReturnType<typeof normaliseComment>[] = []
-  let moreCount = 0
+const parseCommentsTree = (children: RedditThing[], opts: TreeOpts): RedditItem[] => {
+  const { depth = 0, maxDepth, maxChars, subreddit } = opts
+  const out: RedditItem[] = []
   for (const node of children) {
-    if (!node) continue
-    if (node.kind === 'more') {
-      moreCount += (typeof node.data?.count === 'number' ? node.data.count : 0) as number
-      continue
-    }
-    if (node.kind !== 't1') continue
+    if (node?.kind !== 't1') continue
     const author = node.data?.author as string | undefined
     const body = node.data?.body as string | undefined
-    const deleted = author === '[deleted]' || body === '[deleted]' || body === '[removed]' || body == null
+    const deleted = author === '[deleted]' || body == null || REMOVED_BODIES.has(body)
     if (!deleted) {
       out.push(normaliseComment(node, { depth, maxChars, subreddit }))
     }
-    if (depth < maxDepth) {
-      const replies = node.data?.replies as Listing | undefined
-      const replyChildren = replies?.data?.children
-      if (Array.isArray(replyChildren)) {
-        const parsed = parseCommentsTree(replyChildren, { depth: depth + 1, maxDepth, maxChars, subreddit })
-        out.push(...parsed.comments)
-        moreCount += parsed.moreCount
-      }
+    const replyChildren = (node.data?.replies as Listing | undefined)?.data?.children
+    if (depth < maxDepth && Array.isArray(replyChildren)) {
+      out.push(...parseCommentsTree(replyChildren, { depth: depth + 1, maxDepth, maxChars, subreddit }))
     }
   }
-  return { comments: out, moreCount }
+  return out
+}
+
+const listingPosts = (listing: Listing) => (listing?.data?.children ?? []).filter(x => x.kind === 't3').map(normalisePost)
+
+const directSource: RedditSource = {
+  posts: async ({ subreddit, sort, time, limit }) => {
+    const qs = new URLSearchParams({ limit: String(limit) })
+    if (sort === 'top' || sort === 'controversial') qs.set('t', time)
+    return listingPosts((await withRetry(() => fetchRedditJsonDirect(buildUrl(`/r/${subreddit}/${sort}?${qs}`)))) as Listing)
+  },
+  search: async ({ query, subreddit, sort, time, limit }) => {
+    const qs = new URLSearchParams({ q: query, sort, t: time, limit: String(limit), type: 'link' })
+    if (subreddit) qs.set('restrict_sr', 'on')
+    const path = subreddit ? `/r/${subreddit}/search?${qs}` : `/search?${qs}`
+    return listingPosts((await withRetry(() => fetchRedditJsonDirect(buildUrl(path)))) as Listing)
+  },
+  thread: async ({ postId, limit, maxDepth, maxChars }) => {
+    const data = (await withRetry(() => fetchRedditJsonDirect(buildUrl(`/comments/${postId}?limit=${limit}`)))) as [Listing, Listing]
+    const postChild = data[0]?.data?.children?.find(x => x.kind === 't3')
+    const post = postChild ? normalisePost(postChild) : null
+    const comments = parseCommentsTree(data[1]?.data?.children ?? [], { maxDepth, maxChars, subreddit: post?.subreddit })
+    return { post, comments }
+  },
+}
+
+const callFetchLayer = async (endpoint: string, body: Record<string, unknown>, apiKey: string) => {
+  const res = await fetch(`${FETCHLAYER_URL}/${endpoint}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...body, timeoutMs: FETCHLAYER_TIMEOUT_MS }),
+    signal: AbortSignal.timeout(FETCHLAYER_TIMEOUT_MS + 5_000),
+  })
+  const payload: unknown = await res.json().catch(() => null)
+  if (res.ok && isRecord(payload)) {
+    return payload
+  }
+  if (res.status === 401) {
+    throw new FetchLayerError('FetchLayer rejected the API key. Check your FetchLayer API key in Settings > Tools.', false)
+  }
+  const message = isRecord(payload) ? (optString(payload.error) ?? `HTTP ${res.status}`) : `HTTP ${res.status}`
+  const retryable = isRecord(payload) && typeof payload.retryable === 'boolean' ? payload.retryable : res.status >= 500
+  throw new FetchLayerError(`FetchLayer ${res.status}: ${message}`, retryable)
+}
+
+const fetchLayerPost = (item: Record<string, unknown>): RedditItem => {
+  const body = optString(item.bodyMarkdown) ?? optString(item.bodyText) ?? optString(item.previewText)
+  return {
+    subreddit: optString(item.subreddit),
+    title: optString(item.title),
+    created_at: optString(item.createdAt) ?? null,
+    url: optString(item.permalink) ?? optString(item.url) ?? null,
+    snippet: body ? body.slice(0, SNIPPET_CHARS) : null,
+    score: optNumber(item.score),
+    num_comments: optNumber(item.commentCount),
+  }
+}
+
+const flattenFetchLayerComments = (nodes: Record<string, unknown>[], opts: Omit<TreeOpts, 'depth'>): RedditItem[] =>
+  nodes.flatMap(node => {
+    const depth = optNumber(node.depth) ?? 0
+    if (depth > opts.maxDepth) {
+      return []
+    }
+    const body = optString(node.bodyMarkdown) ?? optString(node.bodyText) ?? ''
+    const visible = node.removed !== true && body !== '' && !REMOVED_BODIES.has(body)
+    const own: RedditItem[] = visible
+      ? [
+          {
+            subreddit: opts.subreddit,
+            title: `comment (depth ${depth})`,
+            created_at: optString(node.createdAt) ?? null,
+            url: optString(node.permalink) ?? null,
+            snippet: body.slice(0, opts.maxChars),
+            score: optNumber(node.score),
+          },
+        ]
+      : []
+    return [...own, ...flattenFetchLayerComments(records(node.children), opts)]
+  })
+
+const fetchLayerSource = (apiKey: string): RedditSource => ({
+  posts: async ({ subreddit, sort, time, limit }) => {
+    const timeFilter = sort === 'top' || sort === 'controversial' ? { time } : {}
+    const response = await withRetry(() => callFetchLayer('community-posts', { subreddit, sort, limit, ...timeFilter }, apiKey))
+    return records(response.items).map(fetchLayerPost)
+  },
+  search: async ({ query, subreddit, sort, time, limit, withBody }) => {
+    const request = {
+      query,
+      sort,
+      time,
+      limit,
+      pages: Math.ceil(limit / FETCHLAYER_PAGE_SIZE),
+      ...(subreddit ? { subreddit } : {}),
+      ...(withBody ? { include: ['body'] } : {}),
+    }
+    const response = await withRetry(() => callFetchLayer('search', request, apiKey))
+    return records(response.items).map(fetchLayerPost)
+  },
+  thread: async ({ postUrl, limit, maxDepth, maxChars }) => {
+    const response = await withRetry(() => callFetchLayer('post', { url: postUrl, depth: maxDepth, totalCommentLimit: limit, include: ['bodyMarkdown'] }, apiKey))
+    const post = optString(response.title) ? fetchLayerPost(response) : null
+    const comments = flattenFetchLayerComments(records(response.comments), { maxDepth, maxChars, subreddit: post?.subreddit })
+    return { post, comments }
+  },
+})
+
+const resolveSource = async (context: ToolContext) => {
+  const apiKey = await context.getApiKey('fetchlayer')
+  return apiKey ? fetchLayerSource(apiKey) : directSource
 }
 
 const keywordHits = (text: string, keywords: string[]) => {
@@ -301,17 +332,17 @@ const keywordHits = (text: string, keywords: string[]) => {
 }
 
 const mdEscape = (s: string | null | undefined) => (s ?? '').replace(/[[\]]/g, '')
-const formatItem = (p: { subreddit?: string; title?: string; created_at: string | null; url: string | null; snippet: string | null }, n: number) => {
+const formatItem = (p: RedditItem, n: number) => {
   const sub = p.subreddit ? `r/${p.subreddit}` : 'r/?'
   const title = mdEscape(p.title) || '(untitled)'
   const url = p.url ?? ''
-  const snippet = p.snippet ? `\n   ${p.snippet.replace(/\n\n+/g, ' ').slice(0, 800)}` : ''
-  return `${n}. **${title}** — ${sub}\n   - created_at: ${p.created_at ?? 'unknown'}\n   - url: ${url}${snippet}`
+  const score = typeof p.score === 'number' ? `\n   - score: ${p.score}` : ''
+  const comments = typeof p.num_comments === 'number' ? `\n   - comments: ${p.num_comments}` : ''
+  const snippet = p.snippet ? `\n   ${p.snippet.replace(/\n\n+/g, ' ').slice(0, SNIPPET_CHARS)}` : ''
+  return `${n}. **${title}** — ${sub}\n   - created_at: ${p.created_at ?? 'unknown'}${score}${comments}\n   - url: ${url}${snippet}`
 }
 
 type Args = Record<string, unknown>
-
-const getDecodoToken = (context: ToolContext) => context.getApiKey('decodo')
 
 const cmdPosts = async (args: Args, context: ToolContext) => {
   const subreddit = String(args.subreddit ?? '')
@@ -319,13 +350,8 @@ const cmdPosts = async (args: Args, context: ToolContext) => {
   const sort = String(args.sort ?? 'hot')
   const time = String(args.time ?? 'day')
   const limit = clamp(args.limit, 1, 100, 10)
-  const token = await getDecodoToken(context)
 
-  const qs = new URLSearchParams({ limit: String(limit) })
-  if (sort === 'top' || sort === 'controversial') qs.set('t', time)
-
-  const listing = (await fetchWithRetry(buildUrl(`/r/${subreddit}/${sort}?${qs}`), token)) as Listing
-  const posts = (listing?.data?.children ?? []).filter(x => x.kind === 't3').map(normalisePost)
+  const posts = await (await resolveSource(context)).posts({ subreddit, sort, time, limit })
   if (posts.length === 0) return 'No posts found.'
   return `## Posts (r/${subreddit}, ${sort})\n\n${posts.map((p, n) => formatItem(p, n + 1)).join('\n\n')}`
 }
@@ -337,14 +363,8 @@ const cmdSearch = async (args: Args, context: ToolContext) => {
   const sort = String(args.sort ?? 'relevance')
   const time = String(args.time ?? 'all')
   const limit = clamp(args.limit, 1, 100, 10)
-  const token = await getDecodoToken(context)
 
-  const qs = new URLSearchParams({ q: query, sort, t: time, limit: String(limit), type: 'link' })
-  if (scope !== 'all') qs.set('restrict_sr', 'on')
-  const path = scope === 'all' ? `/search?${qs}` : `/r/${scope}/search?${qs}`
-
-  const listing = (await fetchWithRetry(buildUrl(path), token)) as Listing
-  const posts = (listing?.data?.children ?? []).filter(x => x.kind === 't3').map(normalisePost)
+  const posts = await (await resolveSource(context)).search({ query, subreddit: scope === 'all' ? null : scope, sort, time, limit, withBody: false })
   if (posts.length === 0) return 'No results found.'
   return `## Search results (${scope}, "${query}")\n\n${posts.map((p, n) => formatItem(p, n + 1)).join('\n\n')}`
 }
@@ -353,18 +373,14 @@ const cmdThread = async (args: Args, context: ToolContext) => {
   const postId = extractPostId(args.post_id)
   if (!postId) throw new Error('thread requires "post_id" (id or URL)')
   const limit = clamp(args.limit, 1, 500, 50)
-  const maxDepth = clamp(args.depth, 0, 20, 8)
+  const maxDepth = clamp(args.depth, 0, 20, 4)
   const maxChars = clamp(args.max_chars, 50, 20000, DEFAULT_MAX_CHARS)
-  const token = await getDecodoToken(context)
 
-  const data = (await fetchWithRetry(buildUrl(`/comments/${postId}?limit=${limit}`), token)) as [Listing, Listing]
-  const postChild = data[0]?.data?.children?.find(x => x.kind === 't3')
-  const post = postChild ? normaliseThreadPost(postChild) : null
-  const parsed = parseCommentsTree(data[1]?.data?.children ?? [], { maxDepth, maxChars, subreddit: post?.subreddit })
+  const { post, comments } = await (await resolveSource(context)).thread({ postId, postUrl: postUrlFor(args.post_id, postId), limit, maxDepth, maxChars })
   if (!post) return 'Thread not found.'
   const header = formatItem(post, 1)
-  if (parsed.comments.length === 0) return `## Thread\n\n${header}\n\n_No comments._`
-  return `## Thread\n\n${header}\n\n## Comments\n\n${parsed.comments.map((c, n) => formatItem(c, n + 1)).join('\n\n')}`
+  if (comments.length === 0) return `## Thread\n\n${header}\n\n_No comments._`
+  return `## Thread\n\n${header}\n\n## Comments\n\n${comments.map((c, n) => formatItem(c, n + 1)).join('\n\n')}`
 }
 
 const cmdFind = async (args: Args, context: ToolContext) => {
@@ -378,38 +394,27 @@ const cmdFind = async (args: Args, context: ToolContext) => {
   const perSubLimit = clamp(args.per_subreddit_limit, 1, 100, 25)
   const maxResults = clamp(args.max_results, 1, 100, 10)
   const rank = String(args.rank ?? 'new')
-  const token = await getDecodoToken(context)
+  const source = await resolveSource(context)
+  const filtersByKeyword = include.length > 0 || exclude.length > 0
 
-  const collected: ReturnType<typeof normalisePost>[] = []
+  const collected: RedditItem[] = []
 
   for (const sub of subreddits) {
-    let posts: ReturnType<typeof normalisePost>[]
-    if (query) {
-      const qs = new URLSearchParams({ q: query, restrict_sr: 'on', sort: 'new', t: 'all', limit: String(perSubLimit), type: 'link' })
-      const listing = (await fetchWithRetry(buildUrl(`/r/${sub}/search?${qs}`), token)) as Listing
-      posts = (listing?.data?.children ?? []).filter(x => x.kind === 't3').map(normalisePost)
-    } else {
-      const listing = (await fetchWithRetry(buildUrl(`/r/${sub}/new?limit=${perSubLimit}`), token)) as Listing
-      posts = (listing?.data?.children ?? []).filter(x => x.kind === 't3').map(normalisePost)
-    }
+    const posts = query ? await source.search({ query, subreddit: sub, sort: 'new', time: 'all', limit: perSubLimit, withBody: filtersByKeyword }) : await source.posts({ subreddit: sub, sort: 'new', time: 'all', limit: perSubLimit })
 
     for (const p of posts) {
       const text = `${p.title ?? ''}\n\n${p.snippet ?? ''}`
-      const hits = keywordHits(text, include)
-      const exHits = keywordHits(text, exclude)
-
-      if (include.length > 0 && hits.length === 0) continue
-      if (exclude.length > 0 && exHits.length > 0) continue
+      if (include.length > 0 && keywordHits(text, include).length === 0) continue
+      if (exclude.length > 0 && keywordHits(text, exclude).length > 0) continue
       if (typeof p.score === 'number' && p.score < minScore) continue
       if (maxAgeHours != null && hoursAgo(p.created_at) > maxAgeHours) continue
-
       collected.push(p)
     }
   }
 
   collected.sort((a, b) => {
-    if (rank === 'score') return ((b.score as number) ?? 0) - ((a.score as number) ?? 0)
-    if (rank === 'comments') return ((b.num_comments as number) ?? 0) - ((a.num_comments as number) ?? 0)
+    if (rank === 'score') return (b.score ?? 0) - (a.score ?? 0)
+    if (rank === 'comments') return (b.num_comments ?? 0) - (a.num_comments ?? 0)
     if (rank === 'match') return 0
     return new Date(b.created_at ?? 0).getTime() - new Date(a.created_at ?? 0).getTime()
   })
@@ -428,7 +433,7 @@ const COMMANDS: Record<string, (args: Args, context: ToolContext) => Promise<str
 
 export const redditQuery: ToolDefinition = {
   name: 'reddit_query',
-  description: `Query Reddit for posts, comments, and discussions. Uses Decodo (Settings > Tools) when configured for reliable access, otherwise falls back to direct Reddit endpoints. Via Decodo, data comes from Reddit's RSS feeds, so scores, comment counts and comment nesting are unavailable (min_score and rank by score/comments have no effect).
+  description: `Query Reddit for posts, comments, and discussions. Uses FetchLayer (Settings > Tools) when configured for reliable access, otherwise falls back to direct Reddit endpoints.
 
 Workflow guidance:
 - Clarify scope if needed: subreddits + topic keywords + timeframe.
@@ -440,7 +445,7 @@ Commands:
 - "find": Multi-subreddit filtered search. Params: subreddits (required, comma-separated), query, include, exclude (comma-separated keywords), min_score, max_age_hours, max_results, per_subreddit_limit, rank (new|score|comments|match).
 - "posts": List posts from a subreddit. Params: subreddit (required), sort (hot|new|top|controversial|rising), time (day|week|month|year|all), limit.
 - "search": Search posts. Params: query (required), subreddit (default "all"), sort (relevance|top|new|comments), time, limit.
-- "thread": Fetch a post with its comment tree. Params: post_id (required, id or URL), limit, depth, max_chars.`,
+- "thread": Fetch a post with its comment tree. Params: post_id (required, id or URL), limit, depth (default 4), max_chars.`,
   parameters: {
     type: 'object',
     properties: {

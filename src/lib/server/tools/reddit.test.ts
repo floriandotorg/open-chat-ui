@@ -2,96 +2,155 @@ import { redditQuery } from './reddit'
 import type { ToolContext } from './types'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const decodoCtx: ToolContext = { userId: 'u1', getApiKey: async () => 'user:pass', getApiKeys: async () => [] }
+const fetchLayerCtx: ToolContext = { userId: 'u1', getApiKey: async provider => (provider === 'fetchlayer' ? 'ss-test-key' : null), getApiKeys: async () => [] }
 
-const SEARCH_FEED = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom" xmlns:media="http://search.yahoo.com/mrss/"><title>reddit.com: search results - browser automation</title><entry><author><name>/u/Drachenx</name><uri>https://www.reddit.com/user/Drachenx</uri></author><category term="ClaudeAI" label="r/ClaudeAI"/><content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Hi guys, I&amp;#39;ve been using Kimi web bridge &amp;amp; friends.&lt;/p&gt; &lt;p&gt;What do you use?&lt;/p&gt; &lt;/div&gt;&lt;!-- SC_ON --&gt; &amp;#32; submitted by &amp;#32; &lt;a href=&quot;https://www.reddit.com/user/Drachenx&quot;&gt; /u/Drachenx &lt;/a&gt; &lt;br/&gt; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/x/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt; &amp;#32; &lt;span&gt;&lt;a href=&quot;https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/x/&quot;&gt;[comments]&lt;/a&gt;&lt;/span&gt;</content><id>t3_1xfd8ak</id><link href="https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you_the_current_setups_for_browser/" /><updated>2026-10-25T20:41:28+00:00</updated><published>2026-10-25T20:41:28+00:00</published><title>What are you the current setups for browser automation?</title></entry><entry><author><name>/u/cekrem</name><uri>https://www.reddit.com/user/cekrem</uri></author><category term="programming" label="r/programming"/><content type="html">&amp;#32; submitted by &amp;#32; &lt;a href=&quot;https://www.reddit.com/user/cekrem&quot;&gt; /u/cekrem &lt;/a&gt; &lt;br/&gt; &lt;span&gt;&lt;a href=&quot;https://cekrem.github.io/posts/csharp-15-union-types/&quot;&gt;[link]&lt;/a&gt;&lt;/span&gt;</content><id>t3_1xrrmk7</id><link href="https://www.reddit.com/r/programming/comments/1xrrmk7/c_15_union_types/" /><updated>2026-11-09T13:27:16+00:00</updated><published>2026-11-09T13:27:16+00:00</published><title>C# 15: Union Types &amp;amp; Closed Hierarchies</title></entry></feed>`
-
-const THREAD_FEED = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><author><name>/u/Drachenx</name></author><category term="ClaudeAI" label="r/ClaudeAI"/><content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;What do you use?&lt;/p&gt; &lt;/div&gt;&lt;!-- SC_ON --&gt;</content><id>t3_1xfd8ak</id><link href="https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/" /><updated>2026-10-25T20:41:28+00:00</updated><published>2026-10-25T20:41:28+00:00</published><title>What are you the current setups for browser automation?</title></entry><entry><author><name>/u/BenSimonDev</name></author><category term="ClaudeAI" label="r/ClaudeAI" /><content type="html">&lt;!-- SC_OFF --&gt;&lt;div class=&quot;md&quot;&gt;&lt;p&gt;Claude has a Chrome extension.&lt;/p&gt; &lt;p&gt;Try &lt;a href=&quot;https://docs.firecrawl.dev/mcp-server&quot;&gt;Firecrawl MCP&lt;/a&gt;, see &lt;a href=&quot;https://github.com/x/y&quot;&gt;https://github.com/x/y&lt;/a&gt;, ask &lt;a href=&quot;/r/webdev&quot;&gt;r/webdev&lt;/a&gt; or read &lt;a href=&quot;/r/ClaudeAI/wiki/faq&quot;&gt;the FAQ&lt;/a&gt;.&lt;/p&gt; &lt;/div&gt;&lt;!-- SC_ON --&gt;</content><id>t1_19rndz2vjbydc</id><link href="https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/19rndz2vjbydc/"/><updated>2026-10-25T20:45:31+00:00</updated><title>/u/BenSimonDev on What are you the current setups for browser automation?</title></entry></feed>`
-
-const DECODO_FAILURE = {
-  status: 'failed',
-  status_code: 613,
-  message: 'We were not able to scrape the target. You can try the following: 1) Switch between JS and non-JS rendering, 2) Retry the request, 3) Switch to a different geo-location.',
-  task_id: '7525826512197569537',
+const SEARCH_RESPONSE = {
+  listingType: 'search',
+  items: [
+    {
+      id: '1xfd8ak',
+      subreddit: 'ClaudeAI',
+      title: 'What are you the current setups for browser automation?',
+      author: 'Drachenx',
+      score: 3241,
+      commentCount: 418,
+      permalink: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/',
+      url: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/',
+      createdAt: '2026-10-25T20:41:28.000Z',
+      previewText: "Hi guys, I've been using Kimi web bridge & friends.",
+    },
+  ],
 }
 
-const decodoResult = (content: string) => ({ results: [{ content, status_code: 200, task_id: '1', created_at: '', updated_at: '' }] })
+const POST_RESPONSE = {
+  id: '1xfd8ak',
+  subreddit: 'ClaudeAI',
+  title: 'What are you the current setups for browser automation?',
+  score: 1500,
+  commentCount: 87,
+  bodyText: 'What do you use?',
+  bodyMarkdown: 'What do you use?',
+  permalink: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/',
+  createdAt: '2026-10-25T20:41:28.000Z',
+  comments: [
+    {
+      id: 'c1',
+      bodyText: 'Try Firecrawl MCP',
+      bodyMarkdown: 'Try [Firecrawl MCP](https://docs.firecrawl.dev/mcp-server)',
+      score: 42,
+      depth: 0,
+      createdAt: '2026-10-25T20:45:31.000Z',
+      permalink: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/c1/',
+      children: [
+        { id: 'c2', bodyText: '[removed]', removed: true, depth: 1, children: [] },
+        { id: 'c3', bodyText: 'Nested reply', depth: 1, score: 3, children: [] },
+      ],
+    },
+  ],
+  moreComments: [],
+}
 
-const mockDecodo = (respond: (targetUrl: string) => unknown) => {
-  const targetUrls: string[] = []
-  globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+interface CapturedRequest {
+  url: string
+  authorization: string | null
+  body: Record<string, unknown>
+}
+
+const mockFetchLayer = (respond: (endpoint: string) => { status: number; body: unknown }) => {
+  const requests: CapturedRequest[] = []
+  globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
     const body: unknown = JSON.parse(String(init?.body))
-    if (!body || typeof body !== 'object' || !('url' in body) || typeof body.url !== 'string') {
-      throw new Error('missing url in Decodo request')
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      throw new Error('expected a JSON object body')
     }
-    targetUrls.push(body.url)
-    return new Response(JSON.stringify(respond(body.url)), { status: 200, headers: { 'content-type': 'application/json' } })
+    requests.push({ url, authorization: new Headers(init?.headers).get('authorization'), body: Object.fromEntries(Object.entries(body)) })
+    const { status, body: responseBody } = respond(url.split('/').pop() ?? '')
+    return new Response(JSON.stringify(responseBody), { status, headers: { 'content-type': 'application/json' } })
   }) as unknown as typeof fetch
-  return targetUrls
+  return requests
 }
+
+const ok = (body: unknown) => ({ status: 200, body })
 
 const runWithTimers = async (args: Record<string, unknown>) => {
   vi.useFakeTimers()
-  const pending = redditQuery.execute(args, decodoCtx)
+  const pending = redditQuery.execute(args, fetchLayerCtx)
   await vi.runAllTimersAsync()
   return pending
 }
 
-describe('reddit_query via Decodo', () => {
+describe('reddit_query via FetchLayer', () => {
   afterEach(() => {
     vi.useRealTimers()
     vi.restoreAllMocks()
   })
 
-  it('requests the RSS feed for searches, restricted to posts', async () => {
-    const targetUrls = mockDecodo(() => decodoResult(SEARCH_FEED))
-    await redditQuery.execute({ command: 'search', query: 'browser automation' }, decodoCtx)
-    const url = new URL(targetUrls[0])
-    expect(url.pathname).toBe('/search.rss')
-    expect(url.searchParams.get('q')).toBe('browser automation')
-    expect(url.searchParams.get('type')).toBe('link')
+  it('posts searches to the FetchLayer search endpoint with the bearer key', async () => {
+    const requests = mockFetchLayer(() => ok(SEARCH_RESPONSE))
+    await redditQuery.execute({ command: 'search', query: 'browser automation', subreddit: 'ClaudeAI', sort: 'top', time: 'week', limit: 5 }, fetchLayerCtx)
+    expect(requests[0].url).toBe('https://api.fetchlayer.dev/reddit/search')
+    expect(requests[0].authorization).toBe('Bearer ss-test-key')
+    expect(requests[0].body).toMatchObject({ query: 'browser automation', subreddit: 'ClaudeAI', sort: 'top', time: 'week', limit: 5 })
   })
 
-  it('parses posts from the Atom feed', async () => {
-    mockDecodo(() => decodoResult(SEARCH_FEED))
-    const out = await redditQuery.execute({ command: 'search', query: 'browser automation' }, decodoCtx)
+  it('formats search results with score and comment count', async () => {
+    mockFetchLayer(() => ok(SEARCH_RESPONSE))
+    const out = await redditQuery.execute({ command: 'search', query: 'browser automation' }, fetchLayerCtx)
     expect(out).toContain('**What are you the current setups for browser automation?** — r/ClaudeAI')
     expect(out).toContain('created_at: 2026-10-25T20:41:28.000Z')
-    expect(out).toContain('url: https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you_the_current_setups_for_browser/')
+    expect(out).toContain('score: 3241')
+    expect(out).toContain('comments: 418')
+    expect(out).toContain('url: https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/')
     expect(out).toContain("Hi guys, I've been using Kimi web bridge & friends.")
-    expect(out).toContain('What do you use?')
-    expect(out).not.toContain('submitted by')
-    expect(out).toContain('**C# 15: Union Types & Closed Hierarchies** — r/programming')
   })
 
-  it('parses a thread feed into the post and its comments', async () => {
-    const targetUrls = mockDecodo(() => decodoResult(THREAD_FEED))
-    const out = await redditQuery.execute({ command: 'thread', post_id: '1xfd8ak' }, decodoCtx)
-    expect(new URL(targetUrls[0]).pathname).toBe('/comments/1xfd8ak.rss')
+  it('lists subreddit posts through community-posts', async () => {
+    const requests = mockFetchLayer(() => ok(SEARCH_RESPONSE))
+    const out = await redditQuery.execute({ command: 'posts', subreddit: 'ClaudeAI', sort: 'top', time: 'month', limit: 3 }, fetchLayerCtx)
+    expect(requests[0].url).toBe('https://api.fetchlayer.dev/reddit/community-posts')
+    expect(requests[0].body).toMatchObject({ subreddit: 'ClaudeAI', sort: 'top', time: 'month', limit: 3 })
+    expect(out).toContain('## Posts (r/ClaudeAI, top)')
+  })
+
+  it('fetches a thread by id and flattens the comment tree without removed comments', async () => {
+    const requests = mockFetchLayer(() => ok(POST_RESPONSE))
+    const out = await redditQuery.execute({ command: 'thread', post_id: '1xfd8ak' }, fetchLayerCtx)
+    expect(requests[0].url).toBe('https://api.fetchlayer.dev/reddit/post')
+    expect(requests[0].body).toMatchObject({ url: 'https://www.reddit.com/comments/1xfd8ak/' })
     expect(out).toContain('**What are you the current setups for browser automation?** — r/ClaudeAI')
+    expect(out).toContain('What do you use?')
     expect(out).toContain('## Comments')
-    expect(out).toContain('Claude has a Chrome extension.')
-    expect(out).toContain('url: https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/19rndz2vjbydc/')
+    expect(out).toContain('Try [Firecrawl MCP](https://docs.firecrawl.dev/mcp-server)')
+    expect(out).toContain('comment (depth 1)')
+    expect(out).toContain('Nested reply')
+    expect(out).not.toContain('[removed]')
   })
 
-  it('keeps links in bodies as markdown', async () => {
-    mockDecodo(() => decodoResult(THREAD_FEED))
-    const out = await redditQuery.execute({ command: 'thread', post_id: '1xfd8ak' }, decodoCtx)
-    expect(out).toContain('Try [Firecrawl MCP](https://docs.firecrawl.dev/mcp-server), see https://github.com/x/y, ask r/webdev or read [the FAQ](https://www.reddit.com/r/ClaudeAI/wiki/faq).')
+  it('passes a full post URL through unchanged', async () => {
+    const requests = mockFetchLayer(() => ok(POST_RESPONSE))
+    await redditQuery.execute({ command: 'thread', post_id: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/' }, fetchLayerCtx)
+    expect(requests[0].body).toMatchObject({ url: 'https://www.reddit.com/r/ClaudeAI/comments/1xfd8ak/what_are_you/' })
   })
 
-  it('surfaces the Decodo failure message after retrying', async () => {
-    const targetUrls = mockDecodo(() => DECODO_FAILURE)
-    const out = await runWithTimers({ command: 'search', query: 'browser automation' })
-    expect(out).toContain('status 613')
-    expect(out).toContain('We were not able to scrape the target')
-    expect(targetUrls.length).toBeGreaterThan(1)
+  it('reports an invalid key without retrying', async () => {
+    const requests = mockFetchLayer(() => ({ status: 401, body: { error: 'Invalid API key', code: 'unauthorized', retryable: false, requestId: 'r1' } }))
+    const out = await runWithTimers({ command: 'search', query: 'x' })
+    expect(out).toContain('FetchLayer rejected the API key')
+    expect(requests).toHaveLength(1)
   })
 
-  it('recovers when a retry succeeds', async () => {
+  it('retries retryable errors and recovers', async () => {
     let calls = 0
-    mockDecodo(() => (++calls === 1 ? DECODO_FAILURE : decodoResult(SEARCH_FEED)))
+    mockFetchLayer(() => (++calls === 1 ? { status: 503, body: { error: 'Try again', code: 'temporarily_unavailable', retryable: true, requestId: 'r1' } } : ok(SEARCH_RESPONSE)))
     const out = await runWithTimers({ command: 'search', query: 'browser automation' })
     expect(out).toContain('What are you the current setups for browser automation?')
+  })
+
+  it('surfaces non-retryable errors after one attempt', async () => {
+    const requests = mockFetchLayer(() => ({ status: 404, body: { error: 'Post not found', code: 'not_found', retryable: false, requestId: 'r1' } }))
+    const out = await runWithTimers({ command: 'thread', post_id: '1xfd8ak' })
+    expect(out).toContain('Post not found')
+    expect(requests).toHaveLength(1)
   })
 })

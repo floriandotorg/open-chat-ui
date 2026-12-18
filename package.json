@@ -47,7 +47,6 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "1.18.0",
-    "@decodo/sdk-ts": "^5.1.0",
     "@mistralai/mistralai": "^4.1.0",
     "@tailwindcss/typography": "^0.5.20",
     "exa-js": "^2.30.0",
