@@ -24,13 +24,8 @@ let dictationState = $state<'idle' | 'recording' | 'transcribing' | 'error'>('id
 let dictationError = $state('')
 let recordingSeconds = $state(0)
 let waveformBars = $state<number[]>([])
-let mediaRecorder: MediaRecorder | undefined
-let recorderMimeType = ''
-let audioChunks: Blob[] = []
-let analyser: AnalyserNode | undefined
-let audioContext: AudioContext | undefined
-let animationFrame: number | undefined
-let timerInterval: ReturnType<typeof setInterval> | undefined
+let microphoneStarting = $state(false)
+let recordedAudio: Blob | undefined
 let dragCounter = $state(0)
 let isDragging = $derived(dragCounter > 0)
 
@@ -193,69 +188,100 @@ $effect(() => {
 })
 
 const BAR_COUNT = 50
-let lastWaveformTime = 0
 const WAVEFORM_INTERVAL = 20
 
-const updateWaveform = (timestamp: number) => {
-  if (!analyser) return
+interface RecordingSession {
+  stream: MediaStream
+  audioContext?: AudioContext
+  recorder?: MediaRecorder
+  chunks: Blob[]
+  animationFrame?: number
+  timerInterval?: ReturnType<typeof setInterval>
+  transcribe: boolean
+  metering: boolean
+}
 
-  if (timestamp - lastWaveformTime >= WAVEFORM_INTERVAL) {
-    lastWaveformTime = timestamp
-    const dataArray = new Uint8Array(analyser.frequencyBinCount)
-    analyser.getByteFrequencyData(dataArray)
+let session: RecordingSession | undefined
+let destroyed = false
 
-    let sum = 0
-    for (let n = 0; n < dataArray.length; ++n) {
-      sum += dataArray[n]
+const stopMetering = (target: RecordingSession) => {
+  target.metering = false
+  if (target.animationFrame !== undefined) {
+    cancelAnimationFrame(target.animationFrame)
+    target.animationFrame = undefined
+  }
+  clearInterval(target.timerInterval)
+  target.timerInterval = undefined
+  void target.audioContext?.close().catch(() => {})
+  target.audioContext = undefined
+}
+
+const releaseSession = (target: RecordingSession) => {
+  stopMetering(target)
+  for (const track of target.stream.getTracks()) {
+    track.stop()
+  }
+  if (session === target) {
+    session = undefined
+  }
+}
+
+const startMetering = (target: RecordingSession) => {
+  const audioContext = new AudioContext()
+  target.audioContext = audioContext
+  const analyser = audioContext.createAnalyser()
+  analyser.fftSize = 256
+  analyser.smoothingTimeConstant = 0.3
+  audioContext.createMediaStreamSource(target.stream).connect(analyser)
+  target.metering = true
+
+  let lastWaveformTime = 0
+  const updateWaveform = (timestamp: number) => {
+    if (!target.metering) {
+      return
     }
-    const amplitude = Math.min(1, (sum / (dataArray.length * 255)) * 3.5)
-
-    const next = waveformBars.slice(-(BAR_COUNT - 1))
-    next.push(amplitude)
-    waveformBars = next
+    if (timestamp - lastWaveformTime >= WAVEFORM_INTERVAL) {
+      lastWaveformTime = timestamp
+      const dataArray = new Uint8Array(analyser.frequencyBinCount)
+      analyser.getByteFrequencyData(dataArray)
+      let sum = 0
+      for (let n = 0; n < dataArray.length; ++n) {
+        sum += dataArray[n]
+      }
+      const amplitude = Math.min(1, (sum / (dataArray.length * 255)) * 3.5)
+      const next = waveformBars.slice(-(BAR_COUNT - 1))
+      next.push(amplitude)
+      waveformBars = next
+    }
+    target.animationFrame = requestAnimationFrame(updateWaveform)
   }
-
-  animationFrame = requestAnimationFrame(updateWaveform)
+  target.animationFrame = requestAnimationFrame(updateWaveform)
+  target.timerInterval = setInterval(() => {
+    ++recordingSeconds
+  }, 1000)
 }
 
-const stopAnalyser = () => {
-  if (animationFrame) {
-    cancelAnimationFrame(animationFrame)
-    animationFrame = undefined
-  }
-  if (timerInterval) {
-    clearInterval(timerInterval)
-    timerInterval = undefined
-  }
-  if (audioContext) {
-    audioContext.close()
-    audioContext = undefined
-  }
-  analyser = undefined
-}
-
-let shouldTranscribe = false
-
-const handleRecorderStop = () => {
-  if (activeStream) {
-    for (const track of activeStream.getTracks()) track.stop()
-    activeStream = undefined
-  }
-  if (shouldTranscribe) {
-    shouldTranscribe = false
-    transcribeAudio()
-  } else if (dictationState === 'recording') {
-    audioChunks = []
+const handleRecorderStop = (target: RecordingSession) => {
+  const endedWhileRecording = session === target
+  releaseSession(target)
+  if (target.transcribe) {
+    target.transcribe = false
+    recordedAudio = new Blob(target.chunks, { type: target.recorder?.mimeType || 'audio/webm' })
+    void transcribeAudio()
+  } else if (endedWhileRecording && dictationState === 'recording') {
     dictationState = 'idle'
   }
 }
 
-const handleRecorderError = (e: Event) => {
+const handleRecorderError = (target: RecordingSession, e: Event) => {
   console.error('MediaRecorder error:', e)
-  shouldTranscribe = false
-  stopAnalyser()
-  dictationError = 'Recording failed unexpectedly'
-  dictationState = 'error'
+  const isActive = session === target || target.transcribe
+  target.transcribe = false
+  releaseSession(target)
+  if (isActive) {
+    dictationError = 'Recording failed unexpectedly'
+    dictationState = 'error'
+  }
 }
 
 const transcribeAudio = async () => {
@@ -276,10 +302,9 @@ const transcribeAudio = async () => {
   }, timeoutMs)
 
   try {
-    const blob = new Blob(audioChunks, { type: recorderMimeType || 'audio/webm' })
-    if (blob.size === 0) throw new Error('No audio was recorded')
+    if (!recordedAudio || recordedAudio.size === 0) throw new Error('No audio was recorded')
     const form = new FormData()
-    form.append('audio', blob, 'audio')
+    form.append('audio', recordedAudio, 'audio')
 
     const res = await fetch('/api/dictation', {
       method: 'POST',
@@ -300,7 +325,7 @@ const transcribeAudio = async () => {
     if (text) {
       content += (content && !content.endsWith(' ') ? ' ' : '') + text
     }
-    audioChunks = []
+    recordedAudio = undefined
     dictationState = 'idle'
   } catch (err) {
     if (timedOut) return
@@ -316,81 +341,96 @@ const transcribeAudio = async () => {
   }
 }
 
-const retryTranscription = () => {
-  if (dictationState !== 'error' || !audioChunks.length) return
+const retryDictation = () => {
+  if (dictationState !== 'error') return
   dictationError = ''
-  transcribeAudio()
+  if (recordedAudio) {
+    void transcribeAudio()
+    return
+  }
+  dictationState = 'idle'
+  void startRecording()
 }
 
 const discardRecording = () => {
-  audioChunks = []
+  recordedAudio = undefined
   dictationError = ''
   dictationState = 'idle'
 }
 
-let activeStream: MediaStream | undefined
-
 const startRecording = async () => {
-  if (dictationState !== 'idle') return
-
+  if (dictationState !== 'idle' || microphoneStarting) return
+  microphoneStarting = true
+  let target: RecordingSession | undefined
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-    activeStream = stream
-    audioChunks = []
+    target = { stream, chunks: [], transcribe: false, metering: false }
+    if (destroyed) {
+      releaseSession(target)
+      return
+    }
+    session = target
+    const current = target
+    recordedAudio = undefined
     recordingSeconds = 0
     waveformBars = Array(BAR_COUNT).fill(0)
+    startMetering(current)
 
-    audioContext = new AudioContext()
-    const source = audioContext.createMediaStreamSource(stream)
-    analyser = audioContext.createAnalyser()
-    analyser.fftSize = 256
-    analyser.smoothingTimeConstant = 0.3
-    source.connect(analyser)
-    lastWaveformTime = 0
-    animationFrame = requestAnimationFrame(updateWaveform)
-
-    timerInterval = setInterval(() => {
-      ++recordingSeconds
-    }, 1000)
-
-    mediaRecorder = new MediaRecorder(stream)
-    recorderMimeType = mediaRecorder.mimeType
-    mediaRecorder.ondataavailable = e => {
-      if (e.data.size > 0) audioChunks.push(e.data)
+    const recorder = new MediaRecorder(stream)
+    current.recorder = recorder
+    recorder.ondataavailable = e => {
+      if (e.data.size > 0) current.chunks.push(e.data)
     }
-    mediaRecorder.onstop = handleRecorderStop
-    mediaRecorder.onerror = handleRecorderError
-    mediaRecorder.start()
+    recorder.onstop = () => handleRecorderStop(current)
+    recorder.onerror = e => handleRecorderError(current, e)
+    recorder.start()
     dictationState = 'recording'
   } catch (err) {
-    console.error('Microphone access denied:', err)
-    dictationState = 'idle'
+    console.error('Could not start dictation:', err)
+    if (target) {
+      releaseSession(target)
+    }
+    if (!destroyed) {
+      dictationError = `Microphone unavailable: ${err instanceof Error ? err.message : String(err)}`
+      dictationState = 'error'
+    }
+  } finally {
+    microphoneStarting = false
   }
 }
 
-const stopAndTranscribe = () => {
-  if (dictationState !== 'recording' || !mediaRecorder) return
-  stopAnalyser()
-  shouldTranscribe = true
-  dictationState = 'transcribing'
-  if (mediaRecorder.state === 'recording') {
-    mediaRecorder.stop()
+const stopRecording = (transcribe: boolean) => {
+  const current = session
+  if (dictationState !== 'recording' || !current) return
+  session = undefined
+  stopMetering(current)
+  current.transcribe = transcribe
+  dictationState = transcribe ? 'transcribing' : 'idle'
+  if (current.recorder?.state === 'recording') {
+    current.recorder.stop()
   } else {
-    handleRecorderStop()
+    handleRecorderStop(current)
   }
 }
-const cancelRecording = () => {
-  if (dictationState !== 'recording' || !mediaRecorder) return
-  stopAnalyser()
-  shouldTranscribe = false
-  audioChunks = []
-  dictationState = 'idle'
-  if (mediaRecorder.state === 'recording') {
-    mediaRecorder.stop()
-  } else {
-    handleRecorderStop()
+
+const stopAndTranscribe = () => stopRecording(true)
+const cancelRecording = () => stopRecording(false)
+
+$effect(() => () => {
+  destroyed = true
+  const current = session
+  if (!current) {
+    return
   }
-}
+  current.transcribe = false
+  if (current.recorder) {
+    current.recorder.onstop = null
+    if (current.recorder.state !== 'inactive') {
+      current.recorder.stop()
+    }
+  }
+  releaseSession(current)
+})
 </script>
 
 <div class="px-4 pt-2 lg:px-8" style="padding-bottom: max(1rem, env(safe-area-inset-bottom))">
@@ -460,7 +500,7 @@ const cancelRecording = () => {
       </div>
 
       <button
-        onclick={retryTranscription}
+        onclick={retryDictation}
         aria-label="Retry transcription"
         class="shrink-0 rounded-full bg-blue-600 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-blue-700 dark:bg-blue-500 dark:hover:bg-blue-600"
       >
@@ -553,7 +593,7 @@ const cancelRecording = () => {
           <button
             onclick={startRecording}
             aria-label="Dictation"
-            disabled={disabled}
+            disabled={disabled || microphoneStarting}
             class="rounded-full p-2 text-gray-400 transition-colors hover:bg-gray-200 hover:text-gray-600 disabled:opacity-50 dark:text-neutral-400 dark:hover:bg-neutral-600 dark:hover:text-white"
           >
             <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 -0.5 24 24">
