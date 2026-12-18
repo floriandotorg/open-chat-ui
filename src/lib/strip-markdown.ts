@@ -1,6 +1,8 @@
 export const stripMarkdown = (md: string): string =>
   md
     .replace(/\$\$([\s\S]+?)\$\$/g, '$1')
+    .replace(/\\\[([\s\S]+?)\\\]/g, (_, math: string) => math.trim())
+    .replace(/\\\(([^\n]+?)\\\)/g, '$1')
     .replace(/(?<![\\$\w])\$(?!\s)(?!\d)([^\n$]+?)(?<!\s)\$(?!\d)(?![$\w])/g, '$1')
     .replace(/```[\s\S]*?```/g, '')
     .replace(/`([^`]+)`/g, '$1')

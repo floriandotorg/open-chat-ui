@@ -26,3 +26,13 @@ describe('stripMarkdown', () => {
     expect(stripMarkdown('[5](http://a.com) and [6] ref')).toBe('5 and  ref')
   })
 })
+
+describe('stripMarkdown bracket math', () => {
+  it('strips \\[ \\] display math delimiters', () => {
+    expect(stripMarkdown('\\[F = m \\cdot a\\]')).toBe('F = m \\cdot a')
+  })
+
+  it('strips \\( \\) inline math delimiters', () => {
+    expect(stripMarkdown('value \\(x^2\\) here')).toBe('value x^2 here')
+  })
+})

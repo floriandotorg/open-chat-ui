@@ -117,17 +117,23 @@ const renderKatex = (latex: string, displayMode: boolean): string => {
   }
 }
 
+const DISPLAY_MATH = [/\$\$([\s\S]+?)\$\$/g, /\\\[([\s\S]+?)\\\]/g]
+const INLINE_MATH = [/(?<![\\$\w])\$(?!\s)(?!\d)([^\n$]+?)(?<!\s)\$(?!\d)(?![$\w])/g, /\\\(([^\n]+?)\\\)/g]
+const MATH_DELIMITER = /\$|\\\(|\\\[/
+
 const extractMathInSegment = (text: string, mathBlocks: string[]): string => {
-  let result = text.replace(/\$\$([\s\S]+?)\$\$/g, (_, math) => {
+  const placeholder = (latex: string, displayMode: boolean) => {
     const index = mathBlocks.length
-    mathBlocks.push(renderKatex(math.trim(), true))
+    mathBlocks.push(renderKatex(latex, displayMode))
     return `${PH_OPEN}${index}${PH_CLOSE}`
-  })
-  result = result.replace(/(?<![\\$\w])\$(?!\s)(?!\d)([^\n$]+?)(?<!\s)\$(?!\d)(?![$\w])/g, (_, math) => {
-    const index = mathBlocks.length
-    mathBlocks.push(renderKatex(math, false))
-    return `${PH_OPEN}${index}${PH_CLOSE}`
-  })
+  }
+  let result = text
+  for (const pattern of DISPLAY_MATH) {
+    result = result.replace(pattern, (_, math: string) => placeholder(math.trim(), true))
+  }
+  for (const pattern of INLINE_MATH) {
+    result = result.replace(pattern, (_, math: string) => placeholder(math, false))
+  }
   return result
 }
 
@@ -184,7 +190,7 @@ const renderBlockCached = (raw: string, mathBlocks: string[]): string => {
 // DOM when patched via one {@html} per block.
 export const renderMarkdownBlocks = (text: string, streaming = false): string[] => {
   const normalized = normalizeFences(text)
-  const { text: textWithoutMath, mathBlocks } = normalized.includes('$') ? extractMath(normalized) : { text: normalized, mathBlocks: [] }
+  const { text: textWithoutMath, mathBlocks } = MATH_DELIMITER.test(normalized) ? extractMath(normalized) : { text: normalized, mathBlocks: [] }
   const tokens = marked.lexer(textWithoutMath)
   return tokens.map((token, n) => {
     if (streaming && n === tokens.length - 1) {

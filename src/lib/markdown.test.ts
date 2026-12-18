@@ -223,3 +223,34 @@ describe('renderMarkdownBlocks', () => {
     expect(second.join('')).toContain('c')
   })
 })
+
+describe('bracket math delimiters', () => {
+  it('renders display math written with \\[ \\]', () => {
+    const html = renderMarkdown('Newton:\n\n\\[\nF = m_\\mathrm{t} \\cdot a\n\\]\n\nDone')
+    expect(html).toContain('katex-display')
+    expect(html).not.toContain('\\[')
+  })
+
+  it('renders inline math written with \\( \\)', () => {
+    const html = renderMarkdown('- \\(F\\) = Kraft')
+    expect(html).toContain('katex')
+    expect(html).not.toContain('(F)')
+  })
+
+  it('renders inline bracket math inside table cells', () => {
+    const html = renderMarkdown('| Gesetz | \\(F=ma\\) |\n| --- | --- |\n| a | \\(F=G\\frac{mM}{r^2}\\) |')
+    expect(html).toContain('<table>')
+    expect(html.match(/class="katex"/g)).toHaveLength(2)
+  })
+
+  it('renders bracket math in streamed blocks', () => {
+    const blocks = renderMarkdownBlocks('Sie steckt:\n\n\\[\nF = m \\cdot a\n\\]\n\n- \\(a\\) = Beschleunigung')
+    expect(blocks.join('')).toContain('katex-display')
+    expect(blocks.join('')).not.toContain('(a)')
+  })
+
+  it('keeps bracket delimiters inside code', () => {
+    const html = renderMarkdown('use `\\(x\\)` literally')
+    expect(html).not.toContain('katex')
+  })
+})
